@@ -354,7 +354,8 @@ async function startWhatsAppBot() {
       const timeStr = new Intl.DateTimeFormat("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", hour12: false }).format(dateObj).replace(".", ":");
       const dayName = new Intl.DateTimeFormat("id-ID", { timeZone: "Asia/Jakarta", weekday: "long" }).format(dateObj).toUpperCase();
       const dateNum = parseInt(new Intl.DateTimeFormat("id-ID", { timeZone: "Asia/Jakarta", day: "numeric" }).format(dateObj), 10);
-      const fullDateStr = `${dateNum} November 2026`;
+      const monthName = new Intl.DateTimeFormat("id-ID", { timeZone: "Asia/Jakarta", month: "long" }).format(dateObj);
+      const fullDateStr = `${dateNum} ${monthName} 2026`;
 
       // Log pesan yang masuk langsung ke monitor
       const tipeMsg = isLocation ? "SHARELOC" : (hasImage ? "FOTO" : "TEKS");

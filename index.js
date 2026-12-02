@@ -1,7 +1,9 @@
 import makeWASocket, { 
   useMultiFileAuthState, 
   DisconnectReason,
-  downloadMediaMessage 
+  downloadMediaMessage,
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion
 } from "@whiskeysockets/baileys";
 import express from "express";
 import QRCode from "qrcode";
@@ -12,14 +14,14 @@ import { rmSync, existsSync } from "fs";
 // KONFIGURASI BOT HUNGREENS CLOUD 24 JAM (ABSENSI & PENGELUARAN)
 // ===================================================================
 
-const DEFAULT_ATTENDANCE_WEBHOOK = "https://script.google.com/macros/s/AKfycbygD1VyBg73HQ7ENPTBVJZlt1efIZcQtSIxJSRrZqUY_HS-ZbnnYhvU6OMnmFiVFhOlWg/exec";
+const DEFAULT_ATTENDANCE_WEBHOOK = "https://script.google.com/macros/s/AKfycbxfdvKrhrPfcj0W6_5i1d3jptnEw7eh00sBWbdLFbeIMYNWSlA3CpsPde8-sgoosyyn/exec";
 
 let ATTENDANCE_WEBHOOK_URL = process.env.WEBHOOK_URL || DEFAULT_ATTENDANCE_WEBHOOK;
 if (!ATTENDANCE_WEBHOOK_URL || ATTENDANCE_WEBHOOK_URL.includes("docs.google.com")) {
   ATTENDANCE_WEBHOOK_URL = DEFAULT_ATTENDANCE_WEBHOOK;
 }
 
-const EXPENSE_WEBHOOK_URL = process.env.EXPENSE_WEBHOOK_URL || "https://script.google.com/macros/s/AKfycbz4sbrv0czJ0O3EXcwRptUfjXNS_CA6UdrYXXFlYl08Fo-pzrhDeBe9vjeOtrffLVzL7g/exec";
+const EXPENSE_WEBHOOK_URL = process.env.EXPENSE_WEBHOOK_URL || "https://script.google.com/macros/s/AKfycbzNhCMjos71iHB3tkt-67vmPXJE1-oCyZkmb2cgJJLZsURoJjPl7H1KaTTsvQ9IctOr/exec";
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const PORT = process.env.PORT || 3000;
 
@@ -174,7 +176,7 @@ app.get("/reset", async (req, res) => {
     }
     res.send("✅ Session reset berhasil! Silakan buka /qr untuk scan QR Code baru. Bot akan restart otomatis.");
     // Restart bot untuk generate QR baru
-    setTimeout(() => startWhatsAppBot(), 1000);
+    scheduleReconnect(1000);
   } catch (err) {
     addLog("RESET ERROR", err.message);
     res.status(500).send("❌ Gagal reset: " + err.message);
@@ -254,57 +256,93 @@ function cleanAndParseJSON(str) {
   return JSON.parse(cleaned);
 }
 
+let isStarting = false;
+let reconnectTimer = null;
+let consecutive405Count = 0;
+
+function scheduleReconnect(delayMs = 5000) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsAppBot();
+  }, delayMs);
+}
+
 async function startWhatsAppBot() {
-  const { state, saveCreds } = await useMultiFileAuthState("auth_session");
+  if (isStarting) return;
+  isStarting = true;
 
-  const sock = makeWASocket({
-    auth: state,
-    logger: pino({ level: "silent" })
-  });
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState("auth_session");
 
-  sock.ev.on("creds.update", saveCreds);
-
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    if (qr) {
-      currentQRDataURL = await QRCode.toDataURL(qr);
+    // Ambil versi WhatsApp Web terbaru agar tidak ditolak server WA (error 405)
+    let version;
+    try {
+      const waInfo = await fetchLatestWaWebVersion();
+      version = waInfo.version;
+      addLog("VERSI WA", `Menggunakan WA Web v${version.join(".")}`);
+    } catch (err) {
+      const baileysInfo = await fetchLatestBaileysVersion();
+      version = baileysInfo.version;
+      addLog("VERSI WA", `Fallback versi Baileys v${version.join(".")}`);
     }
 
-    if (connection === "close") {
-      isConnected = false;
-      currentQRDataURL = null;
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
-      addLog("KONEKSI", `Koneksi terputus (status: ${statusCode}). LoggedOut: ${isLoggedOut}`);
-      
-      if (isLoggedOut) {
-        // Session expired/logout dari WA — hapus auth lama & generate QR baru
-        addLog("KONEKSI", "🔄 Session expired. Menghapus auth lama & memulai ulang dengan QR baru...");
-        try {
-          if (existsSync("auth_session")) {
-            rmSync("auth_session", { recursive: true, force: true });
-            addLog("KONEKSI", "🗑️ auth_session lama berhasil dihapus");
-          }
-        } catch (e) {
-          addLog("KONEKSI ERROR", `Gagal hapus auth_session: ${e.message}`);
-        }
-        // Restart untuk generate QR baru
-        setTimeout(() => startWhatsAppBot(), 2000);
-      } else {
-        // Koneksi terputus biasa (sinyal, timeout) — reconnect dengan session yang sama
-        startWhatsAppBot();
+    const sock = makeWASocket({
+      auth: state,
+      version,
+      logger: pino({ level: "silent" })
+    });
+
+    sock.ev.on("creds.update", saveCreds);
+
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        currentQRDataURL = await QRCode.toDataURL(qr);
       }
-    } else if (connection === "open") {
-      isConnected = true;
-      currentQRDataURL = null;
-      addLog("KONEKSI", "✅ Berhasil terhubung ke WhatsApp Hungreens!");
-      // Pra-muat seluruh nama grup saat koneksi terbuka
-      await refreshAllGroupNames(sock);
-    }
-  });
 
-  sock.ev.on("messages.upsert", async (m) => {
+      if (connection === "close") {
+        isConnected = false;
+        currentQRDataURL = null;
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        addLog("KONEKSI", `Koneksi terputus (status: ${statusCode}). LoggedOut: ${isLoggedOut}`);
+
+        if (statusCode === 405) {
+          consecutive405Count++;
+        } else {
+          consecutive405Count = 0;
+        }
+
+        if (isLoggedOut || consecutive405Count >= 3) {
+          // Session expired/logout atau 405 berulang — hapus auth lama & generate QR baru
+          addLog("KONEKSI", "🔄 Session tidak valid. Menghapus auth lama & memulai ulang dengan QR baru...");
+          consecutive405Count = 0;
+          try {
+            if (existsSync("auth_session")) {
+              rmSync("auth_session", { recursive: true, force: true });
+              addLog("KONEKSI", "🗑️ auth_session lama berhasil dihapus");
+            }
+          } catch (e) {
+            addLog("KONEKSI ERROR", `Gagal hapus auth_session: ${e.message}`);
+          }
+          scheduleReconnect(3000);
+        } else {
+          // Koneksi terputus biasa (sinyal, timeout) — beri jeda 5 detik sebelum reconnect
+          scheduleReconnect(5000);
+        }
+      } else if (connection === "open") {
+        isConnected = true;
+        currentQRDataURL = null;
+        consecutive405Count = 0;
+        addLog("KONEKSI", "✅ Berhasil terhubung ke WhatsApp Hungreens!");
+        // Pra-muat seluruh nama grup saat koneksi terbuka
+        await refreshAllGroupNames(sock);
+      }
+    });
+
+    sock.ev.on("messages.upsert", async (m) => {
     try {
       const msg = m.messages[0];
       if (!msg || !msg.message) return;
@@ -480,6 +518,13 @@ async function startWhatsAppBot() {
       console.error("Error memproses pesan:", err);
     }
   });
+  } catch (err) {
+    addLog("STARTUP ERROR", err.message);
+    console.error("Gagal menjalankan WhatsApp bot:", err);
+    scheduleReconnect(5000);
+  } finally {
+    isStarting = false;
+  }
 }
 
 async function parseExpenseWithAI(text, imageBase64, imageMime, apiKey) {

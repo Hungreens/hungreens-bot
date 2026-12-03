@@ -268,6 +268,28 @@ function scheduleReconnect(delayMs = 5000) {
   }, delayMs);
 }
 
+async function getLatestWAVersion() {
+  try {
+    const waInfo = await fetchLatestWaWebVersion();
+    if (waInfo?.isLatest && Array.isArray(waInfo.version)) {
+      addLog("VERSI WA", `WA Web terbaru v${waInfo.version.join(".")}`);
+      return waInfo.version;
+    }
+  } catch (err) {}
+
+  try {
+    const baileysInfo = await fetchLatestBaileysVersion();
+    if (baileysInfo?.isLatest && Array.isArray(baileysInfo.version)) {
+      addLog("VERSI WA", `Baileys JSON terbaru v${baileysInfo.version.join(".")}`);
+      return baileysInfo.version;
+    }
+  } catch (err) {}
+
+  const fallbackVersion = [2, 3000, 1057002372];
+  addLog("VERSI WA", `Fallback versi terbaru v${fallbackVersion.join(".")}`);
+  return fallbackVersion;
+}
+
 async function startWhatsAppBot() {
   if (isStarting) return;
   isStarting = true;
@@ -276,16 +298,7 @@ async function startWhatsAppBot() {
     const { state, saveCreds } = await useMultiFileAuthState("auth_session");
 
     // Ambil versi WhatsApp Web terbaru agar tidak ditolak server WA (error 405)
-    let version;
-    try {
-      const waInfo = await fetchLatestWaWebVersion();
-      version = waInfo.version;
-      addLog("VERSI WA", `Menggunakan WA Web v${version.join(".")}`);
-    } catch (err) {
-      const baileysInfo = await fetchLatestBaileysVersion();
-      version = baileysInfo.version;
-      addLog("VERSI WA", `Fallback versi Baileys v${version.join(".")}`);
-    }
+    const version = await getLatestWAVersion();
 
     const sock = makeWASocket({
       auth: state,

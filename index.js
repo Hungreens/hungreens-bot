@@ -586,39 +586,23 @@ Kembalikan format JSON persis seperti ini (hanya JSON murni, tanpa markdown back
 
     parts.unshift({ text: prompt });
 
-    // Model resmi Google Gemini Flash
-    const candidateModels = [
-      "gemini-3.8-flash",
-      "gemini-3.5-flash",
-      "gemini-3.0-flash",
-      "gemini-2.5-flash"
-    ];
-
-    for (const mName of candidateModels) {
+    // Helper pemanggil 1 model Gemini dengan timeout ketat (12 detik) agar tidak macet
+    async function callGeminiModel(mName) {
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${mName}:generateContent?key=${apiKey}`;
-        
-        let res = null;
-        let data = null;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          res = await fetch(endpoint, {
-            method: "POST",
-            headers: { 
-              "Content-Type": "application/json",
-              "x-goog-api-key": apiKey 
-            },
-            body: JSON.stringify({
-              contents: [{ parts: parts }],
-              generationConfig: { responseMimeType: "application/json" }
-            })
-          });
-          data = await res.json();
-          if (res.status === 503 && attempt === 0) {
-            await new Promise(r => setTimeout(r, 1500));
-            continue;
-          }
-          break;
-        }
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { 
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey 
+          },
+          body: JSON.stringify({
+            contents: [{ parts: parts }],
+            generationConfig: { responseMimeType: "application/json" }
+          }),
+          signal: AbortSignal.timeout(12000)
+        });
+        const data = await res.json();
 
         if (res.ok && !data.error) {
           const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -641,6 +625,8 @@ Kembalikan format JSON persis seperti ini (hanya JSON murni, tanpa markdown back
                 addLog("AI SUCCESS", `Berhasil dianalisis oleh [${mName}]: ${items.length} item terdeteksi`);
                 return { isExpense: true, items: items };
               }
+            } else if (parsed && parsed.isExpense === false) {
+              return { isExpense: false, items: [] };
             }
           }
         } else {
@@ -649,6 +635,43 @@ Kembalikan format JSON persis seperti ini (hanya JSON murni, tanpa markdown back
       } catch (err) {
         addLog("AI RETRY", `Model ${mName} err: ${err.message}`);
       }
+      return null;
+    }
+
+    // Model aktif Google Gemini Flash / Flash-Lite
+    const candidateModels = [
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-4-hydrogen"
+    ];
+
+    for (const mName of candidateModels) {
+      const result = await callGeminiModel(mName);
+      if (result !== null) return result;
+    }
+
+    // Fallback dinamis: cek daftar model aktif dari API jika semua model di atas gagal
+    try {
+      const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`, {
+        signal: AbortSignal.timeout(8000)
+      });
+      const listData = await listRes.json();
+      if (Array.isArray(listData?.models)) {
+        const dynamicModels = listData.models
+          .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
+          .map(m => m.name.replace(/^models\//, ""))
+          .filter(name => /flash|gemini/i.test(name) && !/embedding|tts|image|live|thinking/i.test(name) && !candidateModels.includes(name))
+          .slice(0, 2);
+
+        for (const dynName of dynamicModels) {
+          const result = await callGeminiModel(dynName);
+          if (result !== null) return result;
+        }
+      }
+    } catch (e) {
+      addLog("AI RETRY", `Gagal ambil daftar model: ${e.message}`);
     }
   }
 
@@ -699,7 +722,8 @@ function parseSingleLine(line) {
   if (!item || item.length > 50) item = "Belanja Bahan";
 
   const capexKeywords = ["gas", "elpiji", "galon", "token", "pln", "listrik", "air", "pdam", "wifi", "indosat", "sabun", "pel", "tisu", "stiker", "sarung tangan", "kresek"];
-  const isCapex = capexKeywords.some(k => item.toLowerCase().includes(k));
+  const capexRegex = new RegExp(`\\b(${capexKeywords.join("|")})\\b`, "i");
+  const isCapex = capexRegex.test(item);
 
   return {
     category: isCapex ? "CAPEX" : "OPEX",

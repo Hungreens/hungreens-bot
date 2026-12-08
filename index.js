@@ -170,6 +170,9 @@ app.get("/ping", (req, res) => res.send("PONG - Bot Awake!"));
 app.get("/reset", async (req, res) => {
   try {
     addLog("RESET", "⚠️ Manual session reset dipicu via /reset endpoint");
+    cleanupActiveSocket();
+    isConnected = false;
+    currentQRDataURL = null;
     if (existsSync("auth_session")) {
       rmSync("auth_session", { recursive: true, force: true });
       addLog("RESET", "🗑️ Folder auth_session berhasil dihapus");
@@ -184,8 +187,14 @@ app.get("/reset", async (req, res) => {
 });
 
 app.get("/logs", (req, res) => {
+  const targetGroups = Array.from(groupNameCache.values()).filter(
+    name => name.includes("absen") || name.includes("pengeluaran") || name.includes("salad")
+  );
   res.json({
     isConnected,
+    groupsLoaded: groupNameCache.size,
+    targetGroups,
+    lastMessageAt,
     config: {
       attendanceUrl: ATTENDANCE_WEBHOOK_URL,
       expenseUrl: EXPENSE_WEBHOOK_URL,
@@ -205,17 +214,45 @@ app.listen(PORT, () => {
 // ===================================================================
 
 const groupNameCache = new Map();
+const messageStore = new Map();
+let activeSock = null;
+let lastMessageAt = null;
+
+function rememberMessage(msg) {
+  const id = msg?.key?.id;
+  if (!id || !msg?.message) return;
+  messageStore.set(id, msg.message);
+  if (messageStore.size > 500) {
+    const oldestKey = messageStore.keys().next().value;
+    messageStore.delete(oldestKey);
+  }
+}
+
+function cleanupActiveSocket() {
+  if (!activeSock) return;
+  try {
+    activeSock.ev.removeAllListeners();
+    activeSock.ws?.close();
+  } catch (e) {}
+  activeSock = null;
+}
 
 async function refreshAllGroupNames(sock) {
   try {
     const groups = await sock.groupFetchAllParticipating();
+    let count = 0;
     for (const [id, meta] of Object.entries(groups)) {
       if (meta && meta.subject) {
         groupNameCache.set(id, meta.subject.toLowerCase());
+        count++;
       }
     }
-    console.log(`Berhasil memuat ${groupNameCache.size} daftar nama grup WhatsApp.`);
+    const targetGroups = Array.from(groupNameCache.values()).filter(
+      name => name.includes("absen") || name.includes("pengeluaran") || name.includes("salad")
+    );
+    addLog("GRUP", `Memuat ${count} grup (Target terdeteksi: ${targetGroups.join(", ") || "BELUM KETEMU"})`);
   } catch (e) {
+    addLog("GRUP ERROR", `Gagal muat daftar grup: ${e.message}`);
     console.error("Gagal refresh groupFetchAllParticipating:", e.message);
   }
 }
@@ -229,7 +266,9 @@ async function getGroupName(sock, jid) {
       groupNameCache.set(jid, s);
       return s;
     }
-  } catch (e) {}
+  } catch (e) {
+    addLog("GRUP ERROR", `Gagal baca metadata grup ${jid}: ${e.message}`);
+  }
   return "";
 }
 
@@ -259,6 +298,8 @@ function cleanAndParseJSON(str) {
 let isStarting = false;
 let reconnectTimer = null;
 let consecutive405Count = 0;
+let cachedWAVersion = null;
+let cachedWAVersionAt = 0;
 
 function scheduleReconnect(delayMs = 5000) {
   if (reconnectTimer) return;
@@ -269,9 +310,15 @@ function scheduleReconnect(delayMs = 5000) {
 }
 
 async function getLatestWAVersion() {
+  if (cachedWAVersion && Date.now() - cachedWAVersionAt < 6 * 60 * 60 * 1000) {
+    return cachedWAVersion;
+  }
+
   try {
     const waInfo = await fetchLatestWaWebVersion();
     if (waInfo?.isLatest && Array.isArray(waInfo.version)) {
+      cachedWAVersion = waInfo.version;
+      cachedWAVersionAt = Date.now();
       addLog("VERSI WA", `WA Web terbaru v${waInfo.version.join(".")}`);
       return waInfo.version;
     }
@@ -280,12 +327,14 @@ async function getLatestWAVersion() {
   try {
     const baileysInfo = await fetchLatestBaileysVersion();
     if (baileysInfo?.isLatest && Array.isArray(baileysInfo.version)) {
+      cachedWAVersion = baileysInfo.version;
+      cachedWAVersionAt = Date.now();
       addLog("VERSI WA", `Baileys JSON terbaru v${baileysInfo.version.join(".")}`);
       return baileysInfo.version;
     }
   } catch (err) {}
 
-  const fallbackVersion = [2, 3000, 1057002372];
+  const fallbackVersion = [2, 3000, 1057894411];
   addLog("VERSI WA", `Fallback versi terbaru v${fallbackVersion.join(".")}`);
   return fallbackVersion;
 }
@@ -295,6 +344,7 @@ async function startWhatsAppBot() {
   isStarting = true;
 
   try {
+    cleanupActiveSocket();
     const { state, saveCreds } = await useMultiFileAuthState("auth_session");
 
     // Ambil versi WhatsApp Web terbaru agar tidak ditolak server WA (error 405)
@@ -303,12 +353,20 @@ async function startWhatsAppBot() {
     const sock = makeWASocket({
       auth: state,
       version,
-      logger: pino({ level: "silent" })
+      logger: pino({ level: "silent" }),
+      keepAliveIntervalMs: 25000,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      getMessage: async (key) => messageStore.get(key?.id)
     });
+    activeSock = sock;
 
     sock.ev.on("creds.update", saveCreds);
 
     sock.ev.on("connection.update", async (update) => {
+      if (sock !== activeSock) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -324,6 +382,7 @@ async function startWhatsAppBot() {
 
         if (statusCode === 405) {
           consecutive405Count++;
+          cachedWAVersion = null;
         } else {
           consecutive405Count = 0;
         }
@@ -342,7 +401,7 @@ async function startWhatsAppBot() {
           }
           scheduleReconnect(3000);
         } else {
-          // Koneksi terputus biasa (sinyal, timeout) — beri jeda 5 detik sebelum reconnect
+          // Koneksi terputus biasa (sinyal, timeout, 500/428) — beri jeda 5 detik sebelum reconnect
           scheduleReconnect(5000);
         }
       } else if (connection === "open") {
@@ -356,13 +415,24 @@ async function startWhatsAppBot() {
     });
 
     sock.ev.on("messages.upsert", async (m) => {
+    if (sock !== activeSock) return;
+    for (const msg of (m.messages || [])) {
     try {
-      const msg = m.messages[0];
-      if (!msg || !msg.message) return;
+      if (!msg || !msg.key) continue;
+
+      if (!msg.message) {
+        if (msg.key.remoteJid?.endsWith("@g.us") && msg.messageStubType) {
+          addLog("DEKRIPSI WARN", `Pesan grup tidak terbaca (stub: ${msg.messageStubType}). Jika terus terjadi, buka /reset untuk scan ulang.`);
+        }
+        continue;
+      }
+
+      rememberMessage(msg);
+      lastMessageAt = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" });
 
       // Hanya proses pesan di grup
       const isGroup = msg.key.remoteJid.endsWith("@g.us");
-      if (!isGroup) return;
+      if (!isGroup) continue;
 
       // Buka bungkusan pesan (mendukung pesan sementara / ephemeral / view once)
       const content = unwrapMessage(msg);
@@ -375,7 +445,7 @@ async function startWhatsAppBot() {
       // 1. PENGAMAN LOOP BOT:
       // Abaikan HANYA pesan yang diawali format konfirmasi bot
       if (text.startsWith("✅") || text.startsWith("ℹ️") || text.startsWith("⚠️") || text.includes("*Tercatat ke [")) {
-        return;
+        continue;
       }
 
       // Ambil nama grup
@@ -387,7 +457,7 @@ async function startWhatsAppBot() {
       // HANYA proses jika pesan berasal dari grup Absensi atau Pengeluaran Salad!
       // Jika dari grup lain (STORY PEDIA, keluarga, teman, dll), langsung abaikan 100%!
       if (!isAttendanceGroup && !isExpenseGroup) {
-        return;
+        continue;
       }
 
       const senderJid = msg.key.participant || msg.key.remoteJid;
@@ -416,7 +486,7 @@ async function startWhatsAppBot() {
       // MODUL 1: ABSENSI (HANYA AKTIF DI GRUP ABSENSI)
       // ==============================================================
       if (isAttendanceGroup) {
-        if (!isLocation) return; // Grup absensi hanya menerima shareloc
+        if (!isLocation) continue; // Grup absensi hanya menerima shareloc
 
         addLog("ABSENSI", `📍 Shareloc dari ${senderName} (${timeStr} WIB, tgl ${dateNum})`);
 
@@ -435,7 +505,7 @@ async function startWhatsAppBot() {
         });
         const result = await response.json();
         addLog("SHEET ABSEN", `Respon: ${JSON.stringify(result)}`);
-        return;
+        continue;
       }
 
       // ==============================================================
@@ -458,7 +528,7 @@ async function startWhatsAppBot() {
           }
         }
 
-        if (!text && !imageBase64) return;
+        if (!text && !imageBase64) continue;
 
         if (text) {
           addLog("TEKS", `"${text}" dari ${senderName}`);
@@ -477,7 +547,7 @@ async function startWhatsAppBot() {
 
           if (!EXPENSE_WEBHOOK_URL || EXPENSE_WEBHOOK_URL.includes("docs.google.com")) {
             addLog("PERINGATAN", "EXPENSE_WEBHOOK_URL belum disetel di Render!");
-            return;
+            continue;
           }
 
           const payload = {
@@ -529,6 +599,7 @@ async function startWhatsAppBot() {
     } catch (err) {
       addLog("ERROR", err.message);
       console.error("Error memproses pesan:", err);
+    }
     }
   });
   } catch (err) {

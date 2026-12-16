@@ -90,6 +90,10 @@ let currentQRDataURL = null;
 let isConnected = false;
 let lastMessageAt = null;
 let lastBackupAt = null;
+let rawWsMessages = 0;
+let lastWsMsgInfo = null;
+let totalUpserts = 0;
+let lastRawUpsert = null;
 
 app.get("/", (req, res) => {
   res.send(`
@@ -203,6 +207,12 @@ app.get("/logs", (req, res) => {
     targetGroups,
     lastMessageAt,
     lastBackupAt,
+    debug: {
+      rawWsMessages,
+      lastWsMsgInfo,
+      totalUpserts,
+      lastRawUpsert
+    },
     config: {
       attendanceUrl: ATTENDANCE_WEBHOOK_URL,
       expenseUrl: EXPENSE_WEBHOOK_URL,
@@ -435,17 +445,40 @@ async function startWhatsAppBot() {
     // Ambil versi WhatsApp Web terbaru agar tidak ditolak server WA (error 405)
     const version = await getLatestWAVersion();
 
+    const baileysLogger = pino(
+      { level: "warn" },
+      {
+        write(chunk) {
+          try {
+            const obj = JSON.parse(chunk);
+            const msgText = obj.msg || obj.err?.message || chunk.trim();
+            if (msgText && !/pre-key|closing open session|using old/i.test(msgText)) {
+              addLog("BAILEYS", `${String(msgText).substring(0, 120)}`);
+            }
+          } catch {}
+        }
+      }
+    );
+
     const sock = makeWASocket({
       auth: state,
       version,
-      logger: pino({ level: "silent" }),
-      syncFullHistory: false,
-      markOnlineOnConnect: false,
+      logger: baileysLogger,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
       keepAliveIntervalMs: 25000
     });
     activeSock = sock;
+
+    sock.ws.on("CB:message", (node) => {
+      rawWsMessages++;
+      lastWsMsgInfo = {
+        at: new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" }),
+        from: node?.attrs?.from || null,
+        participant: node?.attrs?.participant || null,
+        type: node?.attrs?.type || null
+      };
+    });
 
     sock.ev.on("creds.update", async () => {
       await saveCreds();
@@ -503,6 +536,17 @@ async function startWhatsAppBot() {
     });
 
     sock.ev.on("messages.upsert", async (m) => {
+    totalUpserts++;
+    const firstMsg = m.messages?.[0];
+    lastRawUpsert = {
+      at: new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" }),
+      type: m.type,
+      count: m.messages?.length || 0,
+      remoteJid: firstMsg?.key?.remoteJid || null,
+      fromMe: !!firstMsg?.key?.fromMe,
+      hasMessage: !!firstMsg?.message,
+      stubType: firstMsg?.messageStubType || null
+    };
     for (const msg of (m.messages || [])) {
     try {
       if (!msg || !msg.key || !msg.key.remoteJid) continue;

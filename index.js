@@ -254,11 +254,22 @@ async function getGroupName(sock, jid) {
 function unwrapMessage(msg) {
   let m = msg.message;
   if (!m) return {};
-  while (m.ephemeralMessage || m.viewOnceMessage || m.viewOnceMessageV2 || m.documentWithCaptionMessage) {
-    m = m.ephemeralMessage?.message 
-      || m.viewOnceMessage?.message 
-      || m.viewOnceMessageV2?.message 
-      || m.documentWithCaptionMessage?.message;
+  while (
+    m.ephemeralMessage ||
+    m.viewOnceMessage ||
+    m.viewOnceMessageV2 ||
+    m.viewOnceMessageV2Extension ||
+    m.documentWithCaptionMessage ||
+    m.deviceSentMessage ||
+    m.editedMessage?.message?.protocolMessage?.editedMessage
+  ) {
+    m = m.ephemeralMessage?.message
+      || m.viewOnceMessage?.message
+      || m.viewOnceMessageV2?.message
+      || m.viewOnceMessageV2Extension?.message
+      || m.documentWithCaptionMessage?.message
+      || m.deviceSentMessage?.message
+      || m.editedMessage?.message?.protocolMessage?.editedMessage;
   }
   return m || {};
 }
@@ -492,15 +503,30 @@ async function startWhatsAppBot() {
     });
 
     sock.ev.on("messages.upsert", async (m) => {
+    for (const msg of (m.messages || [])) {
     try {
-      const msg = m.messages[0];
-      if (!msg || !msg.message) return;
+      if (!msg || !msg.key || !msg.key.remoteJid) continue;
 
       // Hanya proses pesan di grup
       const isGroup = msg.key.remoteJid.endsWith("@g.us");
-      if (!isGroup) return;
+      if (!isGroup) continue;
 
-      // Buka bungkusan pesan (mendukung pesan sementara / ephemeral / view once)
+      // Ambil nama grup terlebih dahulu agar bisa mendeteksi pesan stub/gagal dekripsi di grup target
+      const groupName = await getGroupName(sock, msg.key.remoteJid);
+      const isAttendanceGroup = groupName && groupName.includes("absen");
+      const isExpenseGroup = groupName && (groupName.includes("pengeluaran") || groupName.includes("salad"));
+
+      // HANYA proses jika pesan berasal dari grup Absensi atau Pengeluaran Salad!
+      if (!isAttendanceGroup && !isExpenseGroup) {
+        continue;
+      }
+
+      if (!msg.message) {
+        addLog("DECRYPT INFO", `Pesan di [${groupName}] belum terdekripsi (stub=${msg.messageStubType || "unknown"}, fromMe=${!!msg.key.fromMe})`);
+        continue;
+      }
+
+      // Buka bungkusan pesan (mendukung pesan sementara / ephemeral / view once / deviceSent)
       const content = unwrapMessage(msg);
 
       let text = content.conversation 
@@ -511,19 +537,7 @@ async function startWhatsAppBot() {
       // 1. PENGAMAN LOOP BOT:
       // Abaikan HANYA pesan yang diawali format konfirmasi bot
       if (text.startsWith("✅") || text.startsWith("ℹ️") || text.startsWith("⚠️") || text.includes("*Tercatat ke [")) {
-        return;
-      }
-
-      // Ambil nama grup
-      const groupName = await getGroupName(sock, msg.key.remoteJid);
-
-      const isAttendanceGroup = groupName && groupName.includes("absen");
-      const isExpenseGroup = groupName && (groupName.includes("pengeluaran") || groupName.includes("salad"));
-
-      // HANYA proses jika pesan berasal dari grup Absensi atau Pengeluaran Salad!
-      // Jika dari grup lain (STORY PEDIA, keluarga, teman, dll), langsung abaikan 100%!
-      if (!isAttendanceGroup && !isExpenseGroup) {
-        return;
+        continue;
       }
 
       const senderJid = msg.key.participant || msg.key.remoteJid;
@@ -572,7 +586,7 @@ async function startWhatsAppBot() {
         });
         const result = await response.json();
         addLog("SHEET ABSEN", `Respon: ${JSON.stringify(result)}`);
-        return;
+        continue;
       }
 
       // ==============================================================
@@ -595,7 +609,7 @@ async function startWhatsAppBot() {
           }
         }
 
-        if (!text && !imageBase64) return;
+        if (!text && !imageBase64) continue;
 
         if (text) {
           addLog("TEKS", `"${text}" dari ${senderName}`);
@@ -614,7 +628,7 @@ async function startWhatsAppBot() {
 
           if (!EXPENSE_WEBHOOK_URL || EXPENSE_WEBHOOK_URL.includes("docs.google.com")) {
             addLog("PERINGATAN", "EXPENSE_WEBHOOK_URL belum disetel di Render!");
-            return;
+            continue;
           }
 
           const payload = {
@@ -666,6 +680,7 @@ async function startWhatsAppBot() {
     } catch (err) {
       addLog("ERROR", err.message);
       console.error("Error memproses pesan:", err);
+    }
     }
   });
   } catch (err) {
@@ -844,8 +859,8 @@ function parseSingleLine(line) {
 
   let rem = clean.replace(fullPriceStr, "").trim();
 
-  // Cari Quantity (contoh: 0,740kg, 1kg, 5pcs, 2 pak, 3pc, 1 pc, 2L, 500gr)
-  const qtyRegex = /\b\d+(?:[.,]\d+)?\s*(?:kg|g|gram|ons|pcs|pc|pak|dus|btl|botol|ikat|iket|sisir|kaleng|butir|sak|roll|lembar|l|liter)\b/gi;
+  // Cari Quantity (contoh: 0,740kg, 1/4kg, 1kg, 5pcs, 2 pak, 3pc, 1 pc, 2L, 500gr)
+  const qtyRegex = /\b\d+(?:[.,/]\d+)?\s*(?:kg|g|gram|ons|pcs|pc|pak|dus|btl|botol|ikat|iket|sisir|kaleng|butir|sak|roll|lembar|l|liter)\b/gi;
   const qtyMatches = rem.match(qtyRegex);
   const qtyStr = qtyMatches ? qtyMatches.join(" ") : "";
 
@@ -902,5 +917,13 @@ function getWeekTabName(dateNum) {
   if (dateNum >= 22 && dateNum <= 28) return "MINGGU 4";
   return "MINGGU 5";
 }
+
+process.on("unhandledRejection", (reason) => {
+  addLog("UNHANDLED ERROR", reason?.message || String(reason));
+});
+
+process.on("uncaughtException", (err) => {
+  addLog("UNCAUGHT ERROR", err?.message || String(err));
+});
 
 startWhatsAppBot();

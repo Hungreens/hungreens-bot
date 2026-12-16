@@ -94,6 +94,7 @@ let rawWsMessages = 0;
 let lastWsMsgInfo = null;
 let totalUpserts = 0;
 let lastRawUpsert = null;
+let decryptErrorCount = 0;
 
 app.get("/", (req, res) => {
   res.send(`
@@ -120,6 +121,10 @@ app.get("/", (req, res) => {
             ${isConnected 
               ? `<div class="badge badge-online">● Bot Aktif & Terhubung ke WhatsApp</div>` 
               : `<div class="badge badge-wait">⏳ Perlu Scan WhatsApp</div><p><a class="btn" href="/qr">Buka Halaman Scan QR Code</a></p>`
+            }
+            ${(decryptErrorCount >= 5 && totalUpserts === 0)
+              ? `<p style="color:#dc2626; font-size:13px; font-weight:600;">⚠️ Sesi enkripsi WA tidak sinkron (${decryptErrorCount}x gagal dekripsi). Klik <a href="/reset">Reset Sesi &amp; Scan Ulang QR</a>.</p>`
+              : ""
             }
           </div>
 
@@ -183,12 +188,18 @@ app.get("/ping", (req, res) => res.send("PONG - Bot Awake!"));
 app.get("/reset", async (req, res) => {
   try {
     addLog("RESET", "⚠️ Manual session reset dipicu via /reset endpoint");
+    decryptErrorCount = 0;
+    isConnected = false;
+    currentQRDataURL = null;
+    const oldSock = activeSock;
+    activeSock = null;
+    try { oldSock?.end(undefined); } catch {}
     if (existsSync(AUTH_DIR)) {
       rmSync(AUTH_DIR, { recursive: true, force: true });
       addLog("RESET", "🗑️ Folder auth_session berhasil dihapus");
     }
     await clearCloudSession();
-    res.send("✅ Session reset berhasil! Silakan buka /qr untuk scan QR Code baru. Bot akan restart otomatis.");
+    res.send("✅ Session reset berhasil! Silakan buka <a href='/qr'>/qr</a> untuk scan QR Code baru. Bot akan restart otomatis.");
     // Restart bot untuk generate QR baru
     scheduleReconnect(1000);
   } catch (err) {
@@ -211,7 +222,8 @@ app.get("/logs", (req, res) => {
       rawWsMessages,
       lastWsMsgInfo,
       totalUpserts,
-      lastRawUpsert
+      lastRawUpsert,
+      decryptErrorCount
     },
     config: {
       attendanceUrl: ATTENDANCE_WEBHOOK_URL,
@@ -442,6 +454,15 @@ async function startWhatsAppBot() {
     await restoreSessionFromCloud();
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
+    // Pastikan setiap perubahan Signal key (session, sender-key, pre-key) ikut ter-backup ke Google Drive
+    if (state?.keys?.set) {
+      const originalKeysSet = state.keys.set.bind(state.keys);
+      state.keys.set = async (data) => {
+        await originalKeysSet(data);
+        scheduleSessionBackup(4000);
+      };
+    }
+
     // Ambil versi WhatsApp Web terbaru agar tidak ditolak server WA (error 405)
     const version = await getLatestWAVersion();
 
@@ -451,9 +472,18 @@ async function startWhatsAppBot() {
         write(chunk) {
           try {
             const obj = JSON.parse(chunk);
-            const msgText = obj.msg || obj.err?.message || chunk.trim();
-            if (msgText && !/pre-key|closing open session|using old/i.test(msgText)) {
-              addLog("BAILEYS", `${String(msgText).substring(0, 120)}`);
+            const rawMsg = obj.msg || chunk.trim();
+            const errMsg = obj.err?.message || obj.error?.message || "";
+            const combined = errMsg && !String(rawMsg).includes(errMsg) ? `${rawMsg}: ${errMsg}` : String(rawMsg);
+            if (/failed to decrypt/i.test(combined)) {
+              decryptErrorCount++;
+              if (decryptErrorCount === 1 || decryptErrorCount % 10 === 0) {
+                addLog("BAILEYS", `${combined} (${decryptErrorCount}x)`);
+              }
+              return;
+            }
+            if (combined && !/pre-key|closing open session|using old/i.test(combined)) {
+              addLog("BAILEYS", combined.substring(0, 140));
             }
           } catch {}
         }
@@ -510,6 +540,7 @@ async function startWhatsAppBot() {
           // Session expired/logout atau 405 berulang — hapus auth lama & generate QR baru
           addLog("KONEKSI", "🔄 Session tidak valid. Menghapus auth lama & memulai ulang dengan QR baru...");
           consecutive405Count = 0;
+          decryptErrorCount = 0;
           try {
             if (existsSync(AUTH_DIR)) {
               rmSync(AUTH_DIR, { recursive: true, force: true });

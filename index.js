@@ -8,7 +8,8 @@ import makeWASocket, {
 import express from "express";
 import QRCode from "qrcode";
 import pino from "pino";
-import { rmSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "fs";
+import { rmSync, existsSync, mkdirSync, writeFileSync } from "fs";
+import { readdir, readFile } from "fs/promises";
 import { join, basename } from "path";
 
 // ===================================================================
@@ -122,7 +123,7 @@ app.get("/", (req, res) => {
               ? `<div class="badge badge-online">● Bot Aktif & Terhubung ke WhatsApp</div>` 
               : `<div class="badge badge-wait">⏳ Perlu Scan WhatsApp</div><p><a class="btn" href="/qr">Buka Halaman Scan QR Code</a></p>`
             }
-            ${(decryptErrorCount >= 5 && totalUpserts === 0)
+            ${(decryptErrorCount >= 50 || (decryptErrorCount >= 5 && totalUpserts === 0))
               ? `<p style="color:#dc2626; font-size:13px; font-weight:600;">⚠️ Sesi enkripsi WA tidak sinkron (${decryptErrorCount}x gagal dekripsi). Klik <a href="/reset">Reset Sesi &amp; Scan Ulang QR</a>.</p>`
               : ""
             }
@@ -313,6 +314,9 @@ let consecutive405Count = 0;
 let activeSock = null;
 let backupTimer = null;
 let isBackingUp = false;
+let sessionDirty = false;
+let lastBackupTimestamp = 0;
+const MIN_BACKUP_INTERVAL_MS = 2 * 60 * 1000;
 
 // ===================================================================
 // CLOUD SESSION BACKUP & RESTORE (GOOGLE DRIVE VIA APPS SCRIPT)
@@ -347,17 +351,21 @@ async function restoreSessionFromCloud() {
   return false;
 }
 
-async function backupSessionToCloud() {
+async function backupSessionToCloud(force = false) {
   if (!SESSION_BACKUP_URL || SESSION_BACKUP_URL.includes("docs.google.com")) return;
   if (!isConnected || isBackingUp) return;
+  if (!force && !sessionDirty) return;
+  if (!force && Date.now() - lastBackupTimestamp < MIN_BACKUP_INTERVAL_MS) return;
   if (!existsSync(join(AUTH_DIR, "creds.json"))) return;
 
   isBackingUp = true;
+  sessionDirty = false;
   try {
     const files = {};
-    for (const file of readdirSync(AUTH_DIR)) {
+    const entries = await readdir(AUTH_DIR);
+    for (const file of entries) {
       if (!file.endsWith(".json")) continue;
-      files[file] = readFileSync(join(AUTH_DIR, file), "utf8");
+      files[file] = await readFile(join(AUTH_DIR, file), "utf8");
     }
     if (!files["creds.json"]) return;
 
@@ -369,29 +377,35 @@ async function backupSessionToCloud() {
         action: "backup",
         files
       }),
-      signal: AbortSignal.timeout(20000)
+      signal: AbortSignal.timeout(25000)
     });
     const data = await res.json();
     if (data?.status === "success") {
+      lastBackupTimestamp = Date.now();
       lastBackupAt = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" });
       addLog("BACKUP", `☁️ Sesi WA (${data.fileCount} file) tersimpan aman ke Google Drive.`);
     } else {
+      sessionDirty = true;
       addLog("BACKUP ERROR", `Respon backup: ${JSON.stringify(data)}`);
     }
   } catch (err) {
+    sessionDirty = true;
     addLog("BACKUP ERROR", `Gagal backup sesi: ${err.message}`);
   } finally {
     isBackingUp = false;
   }
 }
 
-function scheduleSessionBackup(delayMs = 8000) {
+function scheduleSessionBackup(delayMs = 30000) {
   if (!SESSION_BACKUP_URL || !isConnected) return;
-  if (backupTimer) clearTimeout(backupTimer);
+  sessionDirty = true;
+  if (backupTimer) return;
+  const elapsed = Date.now() - lastBackupTimestamp;
+  const waitMs = Math.max(delayMs, MIN_BACKUP_INTERVAL_MS - elapsed);
   backupTimer = setTimeout(() => {
     backupTimer = null;
     backupSessionToCloud();
-  }, delayMs);
+  }, waitMs);
 }
 
 async function clearCloudSession() {
@@ -413,7 +427,7 @@ async function clearCloudSession() {
 }
 
 setInterval(() => {
-  if (isConnected) backupSessionToCloud();
+  if (isConnected && sessionDirty) backupSessionToCloud();
 }, 5 * 60 * 1000);
 
 function scheduleReconnect(delayMs = 5000) {
@@ -459,7 +473,7 @@ async function startWhatsAppBot() {
       const originalKeysSet = state.keys.set.bind(state.keys);
       state.keys.set = async (data) => {
         await originalKeysSet(data);
-        scheduleSessionBackup(4000);
+        scheduleSessionBackup(30000);
       };
     }
 
@@ -480,6 +494,11 @@ async function startWhatsAppBot() {
               if (decryptErrorCount === 1 || decryptErrorCount % 10 === 0) {
                 addLog("BAILEYS", `${combined} (${decryptErrorCount}x)`);
               }
+              return;
+            }
+            if (/error in sending keep alive/i.test(combined) && activeSock) {
+              addLog("BAILEYS", "Keep-alive gagal, memicu reconnect otomatis...");
+              try { activeSock.end(undefined); } catch {}
               return;
             }
             if (combined && !/pre-key|closing open session|using old/i.test(combined)) {
@@ -512,7 +531,7 @@ async function startWhatsAppBot() {
 
     sock.ev.on("creds.update", async () => {
       await saveCreds();
-      scheduleSessionBackup(8000);
+      scheduleSessionBackup(30000);
     });
 
     sock.ev.on("connection.update", async (update) => {
@@ -562,7 +581,7 @@ async function startWhatsAppBot() {
         addLog("KONEKSI", "✅ Berhasil terhubung ke WhatsApp Hungreens!");
         // Pra-muat seluruh nama grup saat koneksi terbuka & backup sesi ke Google Drive
         await refreshAllGroupNames(sock);
-        scheduleSessionBackup(3000);
+        scheduleSessionBackup(10000);
       }
     });
 

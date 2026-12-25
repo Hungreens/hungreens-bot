@@ -3,7 +3,8 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestWaWebVersion,
-  fetchLatestBaileysVersion
+  fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore
 } from "@whiskeysockets/baileys";
 import express from "express";
 import QRCode from "qrcode";
@@ -510,7 +511,10 @@ async function startWhatsAppBot() {
     );
 
     const sock = makeWASocket({
-      auth: state,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger)
+      },
       version,
       logger: baileysLogger,
       connectTimeoutMs: 60000,
@@ -634,8 +638,8 @@ async function startWhatsAppBot() {
         continue;
       }
 
-      const senderJid = msg.key.participant || msg.key.remoteJid;
-      const cleanPhone = senderJid.replace(/@.+/, "").replace(/\D/g, "");
+      const rawSenderJid = msg.key.participantAlt || msg.key.participant || msg.key.remoteJid;
+      const cleanPhone = rawSenderJid.replace(/@.+/, "").replace(/\D/g, "");
       const pushName = msg.pushName || (msg.key.fromMe ? "Owner (Dimmy)" : "Karyawan");
       const senderName = msg.key.fromMe ? "Owner (Dimmy)" : resolveEmployeeName(cleanPhone, pushName);
 
